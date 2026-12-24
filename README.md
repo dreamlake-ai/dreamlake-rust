@@ -1,12 +1,15 @@
 # DreamLake sandbox SDK for Rust
 
-Thirteen DreamLake sandbox operations: create and manage sandboxes, start
-processes in them, and read their output through pipes.
+Fifteen DreamLake sandbox operations: create and manage sandboxes, start
+processes in them on pipes or a terminal (PTY), read their output, and write to
+or resize a terminal.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
-It has no PTY, stdin or terminal support, and it does not cover the rest of the
-DreamLake API. It has been tested only against local mock servers.
+**That revision has the thirteen pipe operations only.** Terminal support is in
+this source and is not released; to use it, depend on a local path. There is no
+stdin for pipe processes, and the rest of the DreamLake API is not covered. This
+SDK has been tested only against local mock servers.
 
 ## Install
 
@@ -74,6 +77,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
 
+### Terminals (unreleased)
+
+Give `start` a `terminal` size to run the process on a PTY. Terminal input is
+base64, so that any bytes can be sent:
+
+```rust,no_run
+use dreamlake_sdk::{Error, Processes, json};
+
+async fn list_files(processes: Processes<'_>) -> Result<(), Error> {
+    let started = processes
+        .start(
+            &json!({
+                "requestId": "shell-1",
+                "generation": 1,
+                "argv": ["bash", "-l"],
+                "env": {"TERM": "xterm-256color"},
+                "terminal": {"cols": 80, "rows": 24},
+            }),
+            None,
+        )
+        .await?;
+    let process_id = started["process"]["id"].as_str().unwrap_or_default();
+
+    // "bHMK" is "ls\n".
+    let input = json!({"generation": 1, "operationId": "line-1", "dataBase64": "bHMK"});
+    processes.write_terminal(process_id, &input, None).await?;
+
+    let size = json!({"generation": 1, "operationId": "size-1", "cols": 120, "rows": 40});
+    processes.resize_terminal(process_id, &size, None).await?;
+
+    let logs = processes.logs(process_id, None, None).await?;
+    println!("{}", logs["output"]["chunks"]); // Base64 chunks of the stream "pty".
+    Ok(())
+}
+```
+
+- `cols` is 1 to 500 and `rows` is 1 to 300.
+- One write is 1 to 16384 bytes, as padded standard base64 in its only canonical
+  form. There is no end-of-file field. `BA==` sends the byte `0x04` (Ctrl-D);
+  its effect depends on the terminal mode and program, so it is not an EOF guarantee.
+- Writes and resizes share one set of operation IDs. Use a new `operationId` for
+  each new operation. An explicit replay of the exact same ID and input may
+  recover a retained result after uncertainty; recovery is not guaranteed.
+- `accepted` in the answer does not mean that the program read the input.
+
 ## Try it without an account
 
 This example starts a mock server on localhost. The mock's only program,
@@ -98,6 +146,17 @@ This example starts a mock server on localhost. The mock's only program,
    cargo test --locked --test conformance example_fail_fix_repeat -- --nocapture
    ```
 
+The same three steps on a mock terminal, which reads the line `check VALUE`:
+
+```sh
+# Fail: terminal shows "wanted 42\r\n"
+SANDBOX_EXAMPLE_VALUE=41 cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- --nocapture
+# Fix: terminal shows "ok\r\n"
+SANDBOX_EXAMPLE_VALUE=42 cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- --nocapture
+# Repeat: the last operation ID is sent again, and the line is not typed twice
+cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- --nocapture
+```
+
 ## Operations
 
 | Sandboxes: `client.sandboxes(namespace)` | Processes: `.processes(sandbox_id)` |
@@ -109,6 +168,8 @@ This example starts a mock server on localhost. The mock's only program,
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
 | | `cancel(process_id, options)` |
+| | `write_terminal(process_id, input, options)` (unreleased) |
+| | `resize_terminal(process_id, input, options)` (unreleased) |
 
 Inputs, queries and options are JSON objects with the same camelCase names as the
 TypeScript SDK. The only option is `transportTimeoutMs`. `sandbox_reference` and
@@ -128,7 +189,10 @@ TypeScript SDK. The only option is `transportTimeoutMs`. `sandbox_reference` and
   unsent request to a new connection.
 - **Only `Error::NotSent` proves that a change was not applied.** After any other
   error from `create` or `start`, send the same `requestId` and input again to
-  recover the same sandbox or process. A new ID can run the command twice.
+  recover the same sandbox or process. A new ID can run the command twice. For
+  `write_terminal` and `resize_terminal`, an explicit replay of the exact same
+  `operationId` and input may recover a retained result. The SDK never resends
+  automatically; a new ID can type the same bytes twice.
 - **One deadline covers the whole request**, including the body. The default is
   30 seconds. A `wait`, or a `logs` call with `waitMs`, gets its server-side wait
   plus 30 seconds.
@@ -150,7 +214,7 @@ System proxy settings apply unless you call `no_proxy()`.
 ## Check
 
 ```sh
-sha256sum tests/fixtures/sandbox-pipe-v1.json
+sha256sum tests/fixtures/sandbox-pipe-v1.json tests/fixtures/sandbox-pty-v1.json
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
@@ -162,5 +226,22 @@ the other DreamLake SDKs. Its SHA-256 is
 are replayed over localhost HTTP. The corpus also compares error bodies in
 TypeScript; this SDK does not keep them, so only their status and code are
 compared. Set `SANDBOX_EVIDENCE` to an absolute path to save the transcript.
+
+`tests/fixtures/sandbox-pty-v1.json` is an exact copy of the separate terminal
+corpus. Its SHA-256 is
+`f87b3c6a660206324f75b63436b0af2f11bde7636b21a6d7bad8837b68537d0c`. All 111 cases
+(119 calls) are replayed over localhost HTTP. Its answers are simulated, so this
+shows what the client sends and returns, not what a server or host does. The
+corpus records the TypeScript client. Six response dialect differences are
+listed and checked in `tests/pty_conformance.rs`:
+
+- Three malformed successes (empty, HTML, cut-off JSON) are `Error::Response`.
+  TypeScript returns nothing or the text.
+- Three error answers use `request_failed`: two put the code in an `error`
+  object instead of the supported string field, and one is an HTML 502.
+  These are error-dialect differences, not stronger response validation.
+- Source-confirmed terminal codes in the string `error` field, including
+  `sandbox_terminal_operation_conflict`, retain their fixed code and HTTP status.
+  Unrecognized text is hidden behind `request_failed`.
 
 MIT license.

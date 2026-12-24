@@ -35,6 +35,12 @@ pub mod limits {
     pub const DEFAULT_WAIT_MS: u64 = 30_000;
     /// Largest wait `timeoutMs`.
     pub const MAX_WAIT_MS: u64 = 30_000;
+    /// Most terminal columns.
+    pub const MAX_TERMINAL_COLS: u64 = 500;
+    /// Most terminal rows.
+    pub const MAX_TERMINAL_ROWS: u64 = 300;
+    /// Most bytes in one terminal write, after base64 decoding.
+    pub const MAX_TERMINAL_WRITE_BYTES: usize = 16_384;
     /// Largest `transportTimeoutMs`.
     pub const MAX_TRANSPORT_TIMEOUT_MS: u64 = 2_147_483_647;
     /// Largest integer that every client can represent exactly.
@@ -215,7 +221,9 @@ pub struct Processes<'a> {
 }
 
 impl Processes<'_> {
-    /// Start a process: `{requestId, generation, argv, cwd?, env?, timeoutSeconds?}`. No shell is involved.
+    /// Start a process: `{requestId, generation, argv, cwd?, env?, timeoutSeconds?, terminal?}`. No shell is involved.
+    ///
+    /// `terminal: {cols, rows}` asks for a PTY of that size. Without it the process uses pipes.
     ///
     /// Repeat the same `requestId` and input to recover the same process; a new
     /// ID can run the command twice.
@@ -295,6 +303,42 @@ impl Processes<'_> {
         self.sandboxes.send(Method::POST, path, options).await
     }
 
+    /// Write bytes to a process's terminal: `{generation, operationId, dataBase64}`.
+    ///
+    /// `dataBase64` is padded standard base64 of 1 to 16384 bytes. After an
+    /// uncertain error, an explicit replay of the same `operationId` and input
+    /// may recover the retained result. Recovery is not guaranteed. This SDK
+    /// never resends automatically; a new ID can write the bytes twice.
+    pub async fn write_terminal(
+        &self,
+        process_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/terminal/write", self.one(process_id)?);
+        let body = write_body(input)?;
+        self.sandboxes
+            .request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
+    /// Resize a process's terminal: `{generation, operationId, cols, rows}`.
+    ///
+    /// After an uncertain error, an explicit replay of the same `operationId`
+    /// and input may recover a retained result. It is never retried automatically.
+    pub async fn resize_terminal(
+        &self,
+        process_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/terminal/resize", self.one(process_id)?);
+        let body = resize_body(input)?;
+        self.sandboxes
+            .request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
     fn base(&self) -> Result<String, Error> {
         Ok(format!("{}/processes", self.sandboxes.at(self.sandbox_id)?))
     }
@@ -322,7 +366,7 @@ fn create_body(input: &Value) -> Result<Vec<u8>, Error> {
         return refuse("osSandbox can only be false: no sandbox enforcement is available");
     }
     let mut body = json!({
-        "requestId": request_id(value)?,
+        "requestId": request_id(value, "requestId")?,
         "target": {
             "adapter": "nymph-host",
             "hostId": object_id(target, "hostId")?,
@@ -345,11 +389,12 @@ fn start_body(input: &Value) -> Result<Vec<u8>, Error> {
         "cwd",
         "env",
         "timeoutSeconds",
+        "terminal",
     ];
     let value = fields(input, "Process input", &known)?;
     let generation = member(value, "generation");
     let mut body = json!({
-        "requestId": request_id(value)?,
+        "requestId": request_id(value, "requestId")?,
         "generation": integer(generation, "generation", 1, limits::MAX_SAFE_INTEGER)?,
     });
     let argv = match member(value, "argv") {
@@ -396,6 +441,13 @@ fn start_body(input: &Value) -> Result<Vec<u8>, Error> {
         }
         body["env"] = env.clone();
     }
+    if let Some(terminal) = value.get("terminal") {
+        let size = fields(terminal, "terminal", &["cols", "rows"])?;
+        body["terminal"] = json!({
+            "cols": columns(size, "terminal.cols")?,
+            "rows": rows(size, "terminal.rows")?,
+        });
+    }
     let timeout = value
         .get("timeoutSeconds")
         .map(|value| integer(value, "timeoutSeconds", 1, limits::MAX_TIMEOUT_SECONDS))
@@ -416,6 +468,80 @@ fn start_body(input: &Value) -> Result<Vec<u8>, Error> {
         body.remove("timeoutSeconds");
     }
     Ok(body.to_string().into_bytes())
+}
+
+fn write_body(input: &Value) -> Result<Vec<u8>, Error> {
+    let known = ["generation", "operationId", "dataBase64"];
+    let value = fields(input, "Terminal write", &known)?;
+    let generation = member(value, "generation");
+    let body = json!({
+        "generation": integer(generation, "generation", 1, limits::MAX_SAFE_INTEGER)?,
+        "operationId": request_id(value, "operationId")?,
+        "dataBase64": terminal_data(member(value, "dataBase64"))?,
+    });
+    Ok(body.to_string().into_bytes())
+}
+
+fn resize_body(input: &Value) -> Result<Vec<u8>, Error> {
+    let known = ["generation", "operationId", "cols", "rows"];
+    let value = fields(input, "Terminal resize", &known)?;
+    let generation = member(value, "generation");
+    let body = json!({
+        "generation": integer(generation, "generation", 1, limits::MAX_SAFE_INTEGER)?,
+        "operationId": request_id(value, "operationId")?,
+        "cols": columns(value, "cols")?,
+        "rows": rows(value, "rows")?,
+    });
+    Ok(body.to_string().into_bytes())
+}
+
+fn columns(size: &Map<String, Value>, label: &str) -> Result<u64, Error> {
+    integer(member(size, "cols"), label, 1, limits::MAX_TERMINAL_COLS)
+}
+
+fn rows(size: &Map<String, Value>, label: &str) -> Result<u64, Error> {
+    integer(member(size, "rows"), label, 1, limits::MAX_TERMINAL_ROWS)
+}
+
+fn terminal_data(value: &Value) -> Result<&str, Error> {
+    match value.as_str() {
+        Some(data)
+            if base64_length(data)
+                .is_some_and(|length| (1..=limits::MAX_TERMINAL_WRITE_BYTES).contains(&length)) =>
+        {
+            Ok(data)
+        }
+        _ => refuse(format!(
+            "dataBase64 must be padded standard base64 of 1 to {} bytes",
+            limits::MAX_TERMINAL_WRITE_BYTES
+        )),
+    }
+}
+
+/// How many bytes canonical padded standard base64 stands for, or `None` if it is not that.
+fn base64_length(data: &str) -> Option<usize> {
+    let digits = data
+        .strip_suffix("==")
+        .or_else(|| data.strip_suffix('='))
+        .unwrap_or(data);
+    let padding = data.len() - digits.len();
+    if !data.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut last = 0;
+    for byte in digits.bytes() {
+        last = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+    }
+    // Bits of the last digit that no byte uses must be zero, or two texts would mean the same bytes.
+    let unused = [0, 0b11, 0b1111][padding];
+    (last & unused == 0).then_some(digits.len() * 3 / 4)
 }
 
 fn deadline(options: Option<&Value>, server_wait_ms: u64) -> Result<Duration, Error> {
@@ -494,8 +620,9 @@ fn object_id<'v>(target: &'v Map<String, Value>, key: &str) -> Result<&'v str, E
     }
 }
 
-fn request_id(input: &Map<String, Value>) -> Result<&str, Error> {
-    match input.get("requestId").and_then(Value::as_str) {
+/// A caller-chosen ID: `requestId` or `operationId`.
+fn request_id<'v>(input: &'v Map<String, Value>, key: &str) -> Result<&'v str, Error> {
+    match input.get(key).and_then(Value::as_str) {
         Some(id)
             if id.len() <= 128
                 && id.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -505,9 +632,9 @@ fn request_id(input: &Map<String, Value>) -> Result<&str, Error> {
         {
             Ok(id)
         }
-        _ => refuse(
-            "requestId must be 1-128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit",
-        ),
+        _ => refuse(format!(
+            "{key} must be 1-128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit"
+        )),
     }
 }
 
