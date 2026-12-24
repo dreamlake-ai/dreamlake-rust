@@ -3,7 +3,8 @@
 Thirteen DreamLake sandbox operations: create and manage sandboxes, start
 processes in them, and read their output through pipes.
 
-**This is unpublished local source.** It is not on crates.io; install it by path.
+**Public Git source is available.** This crate is not published on crates.io;
+`publish = false` remains set. Install the reviewed exact Git revision below.
 It has no PTY, stdin or terminal support, and it does not cover the rest of the
 DreamLake API. It has been tested only against local mock servers.
 
@@ -11,12 +12,16 @@ DreamLake API. It has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { path = "../rust-sandbox-sdk-20261224" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "ec777c150e8fb6f6cff2b0aa04f9ed2e20911f3c" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
-It is checked with Rust 1.99.0. Older versions have not been tried. Building the
-TLS library needs a C compiler.
+Run `cargo check` in your application to verify the dependency. Commit its
+`Cargo.lock` to retain the resolved dependencies. For local development, replace
+the Git dependency with `dreamlake-sdk = { path = "/absolute/path/to/dreamlake-rust" }`.
+
+The initial public source passed normal CI with Rust 1.99.0. Older versions have
+not been tried. Building the TLS library needs a C compiler.
 
 ## Use
 
