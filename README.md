@@ -6,8 +6,7 @@ or resize a terminal.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
-**That revision has the thirteen pipe operations only.** Terminal support is in
-this source and is not released; to use it, depend on a local path. There is no
+That revision includes all fifteen pipe and terminal operations. There is no
 stdin for pipe processes, and the rest of the DreamLake API is not covered. This
 SDK has been tested only against local mock servers.
 
@@ -15,7 +14,7 @@ SDK has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "ec777c150e8fb6f6cff2b0aa04f9ed2e20911f3c" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "db2abf8784ece228b07ceef34439813e729d878e" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -77,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
 
-### Terminals (unreleased)
+### Terminals
 
 Give `start` a `terminal` size to run the process on a PTY. Terminal input is
 base64, so that any bytes can be sent:
