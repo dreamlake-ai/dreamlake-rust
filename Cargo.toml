@@ -1,0 +1,19 @@
+[package]
+name = "dreamlake-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "DreamLake sandbox pipe operations for Rust (local source, unpublished)"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+tokio = { version = "=1.55.0", features = ["rt", "time"] }
+
+[dev-dependencies]
+# Exercise downstream HTTP/2 feature unification without changing runtime defaults.
+reqwest = { version = "=0.13.5", default-features = false, features = ["http2"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "net", "io-util", "sync"] }
