@@ -1,6 +1,6 @@
-//! DreamLake sandbox pipe operations.
+//! DreamLake sandbox pipe and terminal operations.
 //!
-//! Thirteen operations over one shared [`Transport`]. Inputs are
+//! Fifteen operations over one shared [`Transport`]. Inputs are
 //! [`serde_json::Value`] objects with the portable camelCase field names. They
 //! are checked before anything is sent; successful JSON is returned as parsed,
 //! without any response-schema validation. See `README.md`.
