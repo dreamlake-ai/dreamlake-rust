@@ -1,6 +1,6 @@
 //! DreamLake sandbox pipe and terminal operations.
 //!
-//! Eighteen wire operations, bounded local [`Processes::run`] and a log iterator
+//! Nineteen wire operations, bounded local [`Processes::run`] and a log iterator
 //! over one shared [`Transport`]. Inputs are
 //! [`serde_json::Value`] objects with the portable camelCase field names. They
 //! are checked before anything is sent; successful JSON is returned as parsed,

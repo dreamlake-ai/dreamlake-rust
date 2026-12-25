@@ -1,9 +1,11 @@
 # DreamLake sandbox SDK for Rust
 
-Eighteen DreamLake sandbox wire operations in this source tree: create and manage
+Nineteen DreamLake sandbox wire operations in this source tree: create and manage
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
 to or resize a terminal, observe file references or byte ranges, and queue pipe
-input or EOF. The pinned Git revision below includes all eighteen operations.
+input or EOF, and [list one directory page](#directory-pages-unreleased-source).
+Directory listing is unreleased source support. The pinned Git revision below
+includes the preceding eighteen operations and excludes directory listing.
 The local [bounded `run`](#bounded-run) convenience is also included and adds no
 wire operation.
 
@@ -334,6 +336,7 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
 | `read_resource(sandbox_id, input, options)` | `cancel(process_id, options)` |
+| `list_resources(sandbox_id, input, options)` (unreleased) | |
 | | `write_terminal(process_id, input, options)` |
 | | `resize_terminal(process_id, input, options)` |
 | | `write_stdin(process_id, input, options)` |
@@ -495,3 +498,80 @@ recovery action; a fresh ID can execute twice. With known identity, observation
 or cancellation is an explicit caller choice. Leader termination never proves
 that descendants are gone. Source changes do not publish a crate or change the
 reviewed public Git revision; `publish = false` remains unchanged.
+
+
+## Directory pages (unreleased source)
+
+`Sandboxes::list_resources(&self, sandbox_id: &str, input: &Value,
+options: Option<&Value>) -> Result<Value, Error>` observes one directory page
+through the existing resource-list POST contract. It is not included in the
+qualified public Git pin above. This source candidate and local generated
+fixtures do not establish a deployed LIST endpoint or selected-host/provider
+qualification. No dependency, version, public pin or `publish = false` setting
+changes here.
+
+```rust,no_run
+use dreamlake_sdk::{Client, Error, Value, json};
+async fn pages(client: &Client, id: &str) -> Result<Value, Error> {
+    let sandboxes = client.sandboxes("fortyfive");
+    let mut input = json!({"version":1,"generation":1,"path":"output","cursor":null});
+    let first = sandboxes.list_resources(id, &input, None).await?;
+    // Wire responses retain native object-only validation; check the cursor's presence.
+    if let Some(cursor) = first.get("nextCursor").filter(|v| !v.is_null()) {
+        input["cursor"] = cursor.clone();
+        return sandboxes.list_resources(id, &input, None).await;
+    }
+    Ok(first)
+}
+```
+
+All four input fields are required: `version`, `generation`, `path`, `cursor`.
+Version is 1; generation is a finite integral JSON number in 1..2^53−1 (whole
+spellings `1.0` and `1e0` are accepted). Cursor must be explicit null or a closed
+object with `version`, `sandboxId`, `generation`, `path`, `rootId`, `rootRevision`
+and `hostCursor`. Unknown keys and wrong/missing/null fields refuse before HTTP.
+The cursor must match the selected sandbox/generation/path. Its root ID is 1–64
+ASCII letters/digits/underscore/hyphen; revisions and sandbox ID are 64 lowercase
+hex. The host token follows ASCII `[0-9]{1,4}:[0-9]{13}:[a-f0-9]{64}` and is opaque;
+no local expiry or authorization is inferred from it.
+
+Existing resource path rules remain: relative UTF-8 at most 1024 bytes and 255
+per component; empty means cwd. Absolute/dot/empty components, backslashes and
+C0/DEL/C1 controls refuse. There is no path normalization or percent decoding.
+Validation and owned compact UTF-8 serialization happen when the async future
+is first polled, before the transport await. The borrow prevents concurrent
+input mutation; dropping an unpolled future sends nothing. List-only encoded
+body limit 8192 counts JSON escaping, without HTML escaping; valid canonical
+continuations fit, including a 4444-byte escaped path example. Read keeps 4096.
+
+A normal page contains at most 200 entries in UTF-8 byte order and a nullable
+next cursor. Size/modification metadata stays nullable; unsupported entries
+remain visible and grant no symlink traversal. Directory metadata and cursors
+are not grants, file references or content snapshots. Names-based continuation
+does not catch every content/metadata change. Obtain a fresh `read_resource`
+reference before reading file bytes; never derive a file revision from a list.
+Each page is independently authorized by the server.
+
+One invocation makes one SDK POST. No implicit next page, retry, cursor reset,
+request-ID recovery, consent fallback, host choice or process mutation is added.
+A stale continuation can be refused as cursor-invalid or directory-changed;
+a later explicit null-cursor request is a fresh observation. The three fixed
+codes `sandbox_resource_cursor_invalid`, `sandbox_resource_directory_changed`
+and `sandbox_resource_directory_too_large` are retained. Other error/403
+mappings, safe redaction, request/client timeouts and response bounds are
+unchanged. Success remains a parsed JSON object without a new schema validator,
+ordering/filtering or normalization of returned data.
+
+Native future drop cancels local observation and returns no value/error/partial
+result. A timeout or lost reply may follow remote read work; neither proves
+remote cancellation or gives a hard-wall cleanup guarantee. Shared client pools
+remain caller-owned. Tests join all generated client tasks, sockets and fixture
+threads, including deliberate early abandonment.
+
+`tests/fixtures/sandbox-resource-list-v1.json` is the unchanged 208-case corpus
+(SHA-256 `68c09ff9f88b83ecce29bf05ccbc1559b75230980cc44dff7818be3df1d492ed`).
+Actual public loopback HTTP tests cover all 208, including six numeric lexical
+cases and the explicit Rust 403/error dialect, plus native future-drop, deadlines,
+response loss/redaction, explicit 200+1 pagination, fresh restart, file-reference
+and distinct byte-range controls. Earlier corpora and closed public Git
+qualifications are retained without replay.
