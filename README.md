@@ -121,6 +121,74 @@ async fn list_files(processes: Processes<'_>) -> Result<(), Error> {
   recover a retained result after uncertainty; recovery is not guaranteed.
 - `accepted` in the answer does not mean that the program read the input.
 
+### Bounded log observation (source-only addition)
+
+This checkout adds `Processes::stream_logs`, a local convenience over `logs`,
+not a sixteenth wire operation. The pinned public Git revision above does not
+include this addition. No new crate release or live-host qualification is claimed.
+
+```rust,no_run
+use dreamlake_sdk::{Error, Processes, json};
+
+async fn observe(processes: Processes<'_>, process_id: &str) -> Result<(), Error> {
+    let mut logs = processes.stream_logs(
+        process_id,
+        &json!({"totalTimeoutMs": 60000, "maxPages": 20}),
+        None,
+    )?;
+    while let Some(page) = logs.next().await? {
+        println!("{}", page["output"]); // Preserve each base64 chunk and its stream.
+    }
+    println!("observation end: {:?}", logs.end());
+    Ok(())
+}
+```
+
+The constructor validates and copies `{totalTimeoutMs, maxPages, cursor?}` and
+`{transportTimeoutMs?}` without HTTP. Total time must be 1–300000 ms and pages
+1–1000; an optional opaque cursor is nonempty and at most 256 UTF-16 code units.
+The monotonic budget starts when the first `next` is polled, includes consumer
+pauses, and bounds admission and each held read. First reads and buffered output
+drains use `waitMs: 0`. Subsequent drained nonterminal pages allow up to 10 seconds
+of server wait, leaving the existing 30-second transport allowance when the
+remaining budget permits. Immediate drained answers are paced to at least 100 ms
+between read starts. No request is prefetched, retried or accumulated.
+
+Pages retain their original parsed JSON, including PTY binary chunks. The
+iterator checks process/sandbox identity, stable positive safe-integer generation,
+state and the closed output/chunk envelope; unrelated process metadata remains
+forward-compatible. Mutating a returned page cannot change its retained cursor.
+`unknown` and empty output are not EOF. All five terminal states drain `hasMore`
+before returning `Ok(None)`. Gap and unavailable pages are returned once and end
+without resetting the cursor. `end()` then records `terminal`, `page_limit`,
+`deadline`, `gap` or `unavailable`, plus page count, last cursor and last state.
+A page/deadline limit does not mean that the remote process ended, and a terminal
+leader does not prove descendant shutdown.
+
+`next(&mut self)` has one exclusive borrower. To interrupt a held read, drop its
+polled future. A surviving iterator then refuses all later advances with the
+fixed `Error::LogStreamInterrupted`, so it cannot silently resend its old cursor.
+Dropping an unpolled future has no effect; dropping the iterator between pages
+stops observation. Cancellation and other errors leave `end()` absent. An explicit
+transport timeout earlier than the total deadline remains `Error::Timeout`;
+invalid controls yield the fixed `Error::LogStreamResponseInvalid`. An observed
+error is sticky and issues no further GET. No unsafe code, SDK background task,
+remote cancel, connect or start is used. Dropping a future closes the local
+exchange; it does not prove remote completion or shutdown of pooled HTTP internals.
+Runtime scheduling or noncooperative transport internals are not a hard wall-time
+guarantee. The existing 32 MiB success-body bound and caller-owned pool remain.
+
+The exact 34-case `tests/fixtures/sandbox-log-stream-v1.json` corpus has SHA-256
+`6793372c4954e025b4505c3ac153a0f0c51e39631e8c2cfc2d4a24cdda26b394` and runs through
+actual localhost HTTP in `cargo test --locked --test log_stream`. Set
+`LOG_STREAM_EVIDENCE` to an absolute task-local path for its actual transcript.
+One existing error dialect is explicit: the corpus's HTTP403
+`sandbox_access_denied` is outside this SDK's unchanged fixed allowlist, so Rust
+returns `request_failed`. It remains an HTTP error, and is not rewritten to claim
+byte-identical TypeScript transcript equality. The remaining pages, cursor/wait
+requests and bounded ends are compared unchanged. This is the Rust log-stream
+slice, not completion of the original cross-language API matrix.
+
 ## Try it without an account
 
 This example starts a mock server on localhost. The mock's only program,
@@ -180,7 +248,7 @@ TypeScript SDK. The only option is `transportTimeoutMs`. `sandbox_reference` and
   text over its limit give `Error::NotSent`. JSON `null` is not an omission. Whole
   numbers in float notation (`2.0`) use the same safe-integer ceiling,
   9007199254740991, with correctly rounded IEEE-754 JSON parsing.
-- **Response fields are not validated.** A success must be a JSON object;
+- **Wire-operation response fields are not validated.** A success must be a JSON object;
   you get its fields as `serde_json` parsed them. Check the fields that you use.
 - **One call sends at most one request.** Redirects are refused and nothing is
   sent again after the server could have seen it. If a reused connection turns out

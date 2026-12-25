@@ -1,9 +1,10 @@
 //! DreamLake sandbox pipe and terminal operations.
 //!
-//! Fifteen operations over one shared [`Transport`]. Inputs are
+//! Fifteen wire operations and a bounded local log iterator over one shared [`Transport`]. Inputs are
 //! [`serde_json::Value`] objects with the portable camelCase field names. They
 //! are checked before anything is sent; successful JSON is returned as parsed,
-//! without any response-schema validation. See `README.md`.
+//! without response-schema validation by the wire operations. [`LogStream`] validates
+//! its control envelope before yielding each unchanged page. See `README.md`.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -15,8 +16,8 @@ pub use client::{Client, MAX_ERROR_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, Transpor
 pub use errors::{Error, ResponseFailure, TransportFailure};
 pub use reqwest::ClientBuilder;
 pub use sandboxes::{
-    Processes, SandboxProcessReference, SandboxReference, Sandboxes, limits,
-    sandbox_process_reference, sandbox_reference,
+    LogStream, LogStreamEnd, LogStreamEndReason, Processes, SandboxProcessReference,
+    SandboxReference, Sandboxes, limits, sandbox_process_reference, sandbox_reference,
 };
 pub use serde_json::{Value, json};
 

@@ -276,6 +276,53 @@ impl Processes<'_> {
             .await
     }
 
+    /// Construct a lazy, bounded pull iterator over existing logs GETs.
+    ///
+    /// `query` requires `{totalTimeoutMs: 1..=300000, maxPages: 1..=1000}`
+    /// and accepts an optional cursor. Inputs are checked and copied now;
+    /// the monotonic budget starts when the first `next` is polled.
+    pub fn stream_logs(
+        &self,
+        process_id: &str,
+        query: &Value,
+        options: Option<&Value>,
+    ) -> Result<LogStream<'_>, Error> {
+        self.one(process_id)?;
+        let query = fields(
+            query,
+            "Log stream query",
+            &["totalTimeoutMs", "maxPages", "cursor"],
+        )?;
+        let total_ms = integer(
+            member(query, "totalTimeoutMs"),
+            "totalTimeoutMs",
+            1,
+            300_000,
+        )?;
+        let max_pages = integer(member(query, "maxPages"), "maxPages", 1, 1000)?;
+        let mut cursor = Query::new();
+        push_cursor(&mut cursor, query)?;
+        let transport_ms = deadline(options, limits::MAX_LOG_WAIT_MS)?.as_millis() as u64;
+        Ok(LogStream {
+            processes: *self,
+            process_id: process_id.to_owned(),
+            total: Duration::from_millis(total_ms),
+            max_pages,
+            transport_ms,
+            cursor: cursor.pop().map(|(_, value)| value),
+            state: None,
+            generation: None,
+            pages: 0,
+            until: None,
+            next_read_at: None,
+            follow: false,
+            pending: false,
+            failure: None,
+            final_reason: None,
+            end: None,
+        })
+    }
+
     /// Watch a process: `{timeoutMs?}`. Neither the wait ending nor dropping the future cancels it.
     pub async fn wait(
         &self,
@@ -348,6 +395,282 @@ impl Processes<'_> {
         record_id(process_id, "processId")?;
         Ok(format!("{base}/{process_id}"))
     }
+}
+
+/// Why a bounded log observation ended. This does not prove descendant shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LogStreamEndReason {
+    /// A terminal leader state and its final output page were observed.
+    Terminal,
+    /// The caller's page budget was consumed.
+    PageLimit,
+    /// The observation budget expired, including time spent in the consumer.
+    Deadline,
+    /// The server reported a cursor gap; no reset is attempted.
+    Gap,
+    /// Output was unavailable; no reset is attempted.
+    Unavailable,
+}
+
+/// A successful bounded end, available after `next` returns `Ok(None)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LogStreamEnd {
+    /// Reason for ending observation, not a remote cancellation result.
+    pub reason: LogStreamEndReason,
+    /// Number of pages returned to the caller.
+    pub pages: u64,
+    /// Last checked output cursor, or the supplied initial cursor.
+    pub cursor: Option<String>,
+    /// Last checked process state, including the nonterminal literal `unknown`.
+    pub state: Option<String>,
+}
+
+/// Borrowing, single-consumer pull observation; no producer task or prefetch.
+///
+/// Dropping a polled pending `next` cancels its local exchange. The surviving
+/// iterator becomes sticky-interrupted and cannot repeat its old cursor.
+/// Dropping an unpolled future does nothing. Neither action cancels the process.
+/// The transport pool remains caller-owned; remote completion is not proven.
+#[derive(Debug)]
+pub struct LogStream<'a> {
+    processes: Processes<'a>,
+    process_id: String,
+    total: Duration,
+    max_pages: u64,
+    transport_ms: u64,
+    cursor: Option<String>,
+    state: Option<String>,
+    generation: Option<u64>,
+    pages: u64,
+    until: Option<tokio::time::Instant>,
+    next_read_at: Option<tokio::time::Instant>,
+    follow: bool,
+    pending: bool,
+    failure: Option<Error>,
+    final_reason: Option<LogStreamEndReason>,
+    end: Option<LogStreamEnd>,
+}
+
+impl LogStream<'_> {
+    /// Return the next unchanged page, or a bounded end. Never retries.
+    ///
+    /// Dropping this future after polling may leave a request unobserved. A
+    /// later call returns `Error::LogStreamInterrupted`, never a second GET.
+    /// A transport deadline earlier than the total budget stays `Error::Timeout`.
+    pub async fn next(&mut self) -> Result<Option<Value>, Error> {
+        if self.pending {
+            return Err(Error::LogStreamInterrupted);
+        }
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        if self.end.is_some() {
+            return Ok(None);
+        }
+        // No await precedes this mark, and only complete settlement clears it.
+        self.pending = true;
+        let result = self.advance().await;
+        self.pending = false;
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
+    /// A natural bounded end only; absent after cancellation, failure or drop.
+    pub fn end(&self) -> Option<&LogStreamEnd> {
+        self.end.as_ref()
+    }
+
+    fn finish(&mut self, reason: LogStreamEndReason) -> Option<Value> {
+        self.end = Some(LogStreamEnd {
+            reason,
+            pages: self.pages,
+            cursor: self.cursor.clone(),
+            state: self.state.clone(),
+        });
+        None
+    }
+
+    async fn advance(&mut self) -> Result<Option<Value>, Error> {
+        use tokio::time::{Instant, sleep_until, timeout_at};
+        let until = *self
+            .until
+            .get_or_insert_with(|| Instant::now() + self.total);
+        if let Some(reason) = self.final_reason {
+            return Ok(self.finish(reason));
+        }
+        if Instant::now() >= until {
+            return Ok(self.finish(LogStreamEndReason::Deadline));
+        }
+        if self.pages >= self.max_pages {
+            return Ok(self.finish(LogStreamEndReason::PageLimit));
+        }
+        if let Some(next) = self.next_read_at {
+            sleep_until(next.min(until)).await;
+        }
+        let now = Instant::now();
+        let remaining = until
+            .saturating_duration_since(now)
+            .as_nanos()
+            .div_ceil(1_000_000) as u64;
+        if remaining == 0 {
+            return Ok(self.finish(LogStreamEndReason::Deadline));
+        }
+        let timeout_ms = remaining.min(self.transport_ms);
+        let wait_ms = if self.follow {
+            timeout_ms
+                .saturating_sub(WAIT_TRANSPORT_OVERHEAD_MS)
+                .min(limits::MAX_LOG_WAIT_MS)
+        } else {
+            0
+        };
+        let mut query = json!({"waitMs": wait_ms});
+        if let Some(cursor) = &self.cursor {
+            query["cursor"] = json!(cursor);
+        }
+        // Keep the transport's own limit independent of our total budget. Otherwise
+        // its clipped timeout is indistinguishable from an earlier HTTP-client error.
+        let options = json!({"transportTimeoutMs": self.transport_ms});
+        let read = self
+            .processes
+            .logs(&self.process_id, Some(&query), Some(&options));
+        // Choose the earlier absolute bound before awaiting. If polling pauses
+        // until both bounds expire, their provenance must not depend on which
+        // nested timeout happens to be polled first on resumption.
+        let read_until = until.min(now + Duration::from_millis(self.transport_ms));
+        let request_limited = read_until < until;
+        let page = match timeout_at(read_until, read).await {
+            // A completed transport failure remains a failure even when delayed
+            // polling observes it after our bound. In particular, an intrinsic
+            // HTTP-client timeout must not become a clean iterator deadline.
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(page)) if Instant::now() < read_until => page,
+            // Never deliver a late successful page. The outer timer owns the
+            // preselected request/total limit, without a clipped inner timeout.
+            _ => {
+                return if request_limited {
+                    Err(Error::Timeout)
+                } else {
+                    Ok(self.finish(LogStreamEndReason::Deadline))
+                };
+            }
+        };
+        let control = stream_page(
+            &page,
+            self.processes.sandbox_id,
+            &self.process_id,
+            self.generation,
+        )?;
+        self.generation = Some(control.generation);
+        self.state = Some(control.state);
+        self.pages += 1;
+        self.final_reason = control.reason;
+        if let Some(cursor) = control.cursor {
+            self.cursor = Some(cursor);
+            self.follow = !control.has_more;
+            self.next_read_at = self.follow.then_some(now + Duration::from_millis(100));
+        }
+        Ok(Some(page))
+    }
+}
+
+struct StreamPage {
+    generation: u64,
+    state: String,
+    cursor: Option<String>,
+    has_more: bool,
+    reason: Option<LogStreamEndReason>,
+}
+
+fn stream_page(
+    value: &Value,
+    sandbox: &str,
+    process: &str,
+    generation: Option<u64>,
+) -> Result<StreamPage, Error> {
+    let invalid = || Error::LogStreamResponseInvalid;
+    let exact = |value: &Value, keys: &[&str]| {
+        value.as_object().is_some_and(|map| {
+            map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key))
+        })
+    };
+    if !exact(value, &["process", "output"]) || !value["process"].is_object() {
+        return Err(invalid());
+    }
+    let p = &value["process"];
+    let current = integer(&p["generation"], "generation", 1, limits::MAX_SAFE_INTEGER)
+        .map_err(|_| invalid())?;
+    let state = p["state"].as_str().ok_or_else(invalid)?;
+    let terminal = ["exited", "cancelled", "timed_out", "failed", "not_launched"].contains(&state);
+    if p["id"] != process
+        || p["sandboxId"] != sandbox
+        || generation.is_some_and(|old| old != current)
+        || !(terminal
+            || ["reserved", "dispatching", "starting", "running", "unknown"].contains(&state))
+    {
+        return Err(invalid());
+    }
+    let output = &value["output"];
+    let status = output["status"].as_str().ok_or_else(invalid)?;
+    let mut control = StreamPage {
+        generation: current,
+        state: state.to_owned(),
+        cursor: None,
+        has_more: false,
+        reason: None,
+    };
+    if status == "available" {
+        if !exact(
+            output,
+            &[
+                "status",
+                "encoding",
+                "chunks",
+                "nextCursor",
+                "hasMore",
+                "truncated",
+            ],
+        ) || output["encoding"] != "base64"
+            || !output["truncated"].is_boolean()
+        {
+            return Err(invalid());
+        }
+        let cursor = output["nextCursor"].as_str().ok_or_else(invalid)?;
+        if cursor.is_empty() || cursor.encode_utf16().count() > limits::MAX_CURSOR_LENGTH {
+            return Err(invalid());
+        }
+        control.has_more = output["hasMore"].as_bool().ok_or_else(invalid)?;
+        for chunk in output["chunks"].as_array().ok_or_else(invalid)? {
+            if !exact(chunk, &["stream", "data"])
+                || !["stdout", "stderr", "pty"]
+                    .iter()
+                    .any(|s| chunk["stream"] == *s)
+                || chunk["data"].as_str().and_then(base64_length).is_none()
+            {
+                return Err(invalid());
+            }
+        }
+        control.cursor = Some(cursor.to_owned());
+        if terminal && !control.has_more {
+            control.reason = Some(LogStreamEndReason::Terminal);
+        }
+    } else {
+        if !["gap", "unavailable"].contains(&status)
+            || !exact(output, &["status", "reason"])
+            || !output["reason"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            return Err(invalid());
+        }
+        control.reason = Some(if status == "gap" {
+            LogStreamEndReason::Gap
+        } else {
+            LogStreamEndReason::Unavailable
+        });
+    }
+    Ok(control)
 }
 
 fn create_body(input: &Value) -> Result<Vec<u8>, Error> {

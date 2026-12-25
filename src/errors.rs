@@ -10,6 +10,10 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// Log iteration received an invalid control envelope. No response data is retained.
+    LogStreamResponseInvalid,
+    /// A pending log advancement was dropped; this iterator cannot dispatch again.
+    LogStreamInterrupted,
     /// Refused before dispatch. This is the only variant that proves that a
     /// mutation was not applied. The message names the field, never its value.
     NotSent(String),
@@ -65,6 +69,8 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LogStreamResponseInvalid => f.write_str("invalid log stream response"),
+            Self::LogStreamInterrupted => f.write_str("log stream advancement interrupted"),
             Self::NotSent(message) => write!(f, "request not sent: {message}"),
             Self::Http { status, code } => write!(f, "({status}) {code}"),
             Self::Transport(TransportFailure::Connect) => f.write_str("could not connect"),
