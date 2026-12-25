@@ -3,9 +3,9 @@
 Eighteen DreamLake sandbox wire operations in this source tree: create and manage
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
 to or resize a terminal, observe file references or byte ranges, and queue pipe
-input or EOF. The pinned Git revision below includes the first sixteen; pipe
-input and EOF are unreleased source additions. The local [bounded `run`](#bounded-run-source-only)
-convenience is also source-only and adds no wire operation.
+input or EOF. The pinned Git revision below includes all eighteen operations.
+The local [bounded `run`](#bounded-run) convenience is also included and adds no
+wire operation.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
@@ -16,7 +16,7 @@ SDK has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "fb0bd3fdc18680361c7bda39b615d20c5cb00440" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "057ad52b986fce38f7a30160c96796a17ce9e836" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -24,11 +24,18 @@ Run `cargo check` in your application to verify the dependency. Commit its
 `Cargo.lock` to retain the resolved dependencies. For local development, replace
 the Git dependency with `dreamlake-sdk = { path = "/absolute/path/to/dreamlake-rust" }`.
 
-The source tree passed normal CI. A fresh public Git consumer pinned to this
-revision passed nine resource test functions with Rust 1.99.0, including the
-shared 155-case corpus through generated HTTP and native cancellation, deadline,
-lost-reply and malformed-response controls. The earlier Git qualification of
-log iteration remains separate; it was not rerun for this resource qualification.
+The pinned source passed normal CI. A fresh public Git consumer at this exact
+revision passed thirteen stdin and run test functions with Rust 1.99.0: the
+84-case input corpus, the 64-case run corpus, and 27 native run scenarios. These
+counts overlap and are not added. All 21 source files and 162 registry checksum
+entries matched the locked installation. The three run cancellation cases use
+native future drop, which returns no error, value or partial snapshot.
+
+Earlier public Git revision `fb0bd3fdc18680361c7bda39b615d20c5cb00440` passed nine
+resource test functions, including its 155-case corpus and native cancellation,
+deadline, lost-reply and malformed-response controls. That resource qualification
+and the earlier log-iteration qualification were not repeated for this release.
+All of these checks use generated local servers; live-host acceptance is separate.
 Older Rust versions have not been tried. Building the TLS library needs a C compiler.
 
 ## Use
@@ -82,11 +89,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
 
-### Pipe input and EOF (unreleased source)
+### Pipe input and EOF
 
 For an existing ordinary process started without `terminal`, `write_stdin` and
-`close_stdin` each send one POST. They require the corresponding server routes;
-the pinned public Git dependency above does not yet include these methods.
+`close_stdin` each send one POST. Both methods are in the pinned public Git
+dependency above and require the corresponding server routes.
 
 ```rust,no_run
 use dreamlake_sdk::{Error, Processes, Value, json};
@@ -118,7 +125,8 @@ and yields no result; a deadline returns `Error::Timeout`. Neither proves remote
 termination or permits resend. Borrowed input is validated and serialized before
 the request await; safe Rust prevents its concurrent mutation. Returned JSON is
 not success-schema validated. Generated loopback tests cover all 84 shared input
-cases and native controls, not deployed host behavior or a new public install.
+cases and native controls. The fresh public Git consumer passed the same corpus;
+deployed host behavior remains separate.
 
 ### File references and byte ranges
 
@@ -163,8 +171,8 @@ idempotent recovery. The existing 403 dialect remains `request_failed`.
 
 `cargo test --locked --test resources` executes the unchanged shared 155-case
 corpus through public API and generated loopback HTTP, plus Rust-native lifetime
-controls. The same tests also passed against the exact public Git dependency
-pinned above. These generated-server checks do not establish live-host acceptance
+controls. The same tests also passed against the earlier public Git dependency
+`fb0bd3fdc18680361c7bda39b615d20c5cb00440`. These generated-server checks do not establish live-host acceptance
 or a crates.io release.
 
 ### Terminals
@@ -215,7 +223,7 @@ async fn list_files(processes: Processes<'_>) -> Result<(), Error> {
 ### Bounded log observation
 
 The pinned public Git revision includes `Processes::stream_logs`, a local
-convenience over `logs`, not a sixteenth wire operation. It is available through
+convenience over `logs` that adds no wire operation. It is available through
 the Git dependency above; there is no crates.io release or live-host qualification.
 
 ```rust,no_run
@@ -328,6 +336,8 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `read_resource(sandbox_id, input, options)` | `cancel(process_id, options)` |
 | | `write_terminal(process_id, input, options)` |
 | | `resize_terminal(process_id, input, options)` |
+| | `write_stdin(process_id, input, options)` |
+| | `close_stdin(process_id, input, options)` |
 
 Inputs, queries and options are JSON objects with the same camelCase names as the
 TypeScript SDK. The only option is `transportTimeoutMs`. `sandbox_reference` and
@@ -404,11 +414,13 @@ listed and checked in `tests/pty_conformance.rs`:
 
 MIT license.
 
-## Bounded run (source only)
+<a id="bounded-run-source-only"></a>
+
+## Bounded run
 
 `Processes::run` sends one literal-argv start, then sequential logs reads with
-required closed local limits. It is not included in the public Git install
-revision above and has not been qualified against a live host/provider.
+required closed local limits. It is included in the pinned public Git revision
+above; live host/provider qualification remains separate.
 
 ```rust,no_run
 use dreamlake_sdk::{Client, Transport, RunReason, RunError, json};
