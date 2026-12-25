@@ -139,6 +139,24 @@ impl<'a> Sandboxes<'a> {
         self.send(Method::GET, self.at(sandbox_id)?, options).await
     }
 
+    /// Obtain a file reference or read a byte range through one resource POST.
+    ///
+    /// `input` is `{kind: "reference", generation, path}` or
+    /// `{kind: "read", reference, offset, length}`. References carry no authority
+    /// and are not snapshots. A stale reference fails without automatic refresh.
+    /// A lost reply may follow a completed remote read; nothing is retried.
+    pub async fn read_resource(
+        &self,
+        sandbox_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/resources/read", self.at(sandbox_id)?);
+        let body = resource_body(sandbox_id, input)?;
+        self.request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
     /// List one page: `{limit?, cursor?}`.
     pub async fn list(
         &self,
@@ -885,6 +903,113 @@ fn deadline(options: Option<&Value>, server_wait_ms: u64) -> Result<Duration, Er
         None => DEFAULT_TRANSPORT_TIMEOUT_MS,
     };
     Ok(Duration::from_millis(ms))
+}
+
+/// Closed resource fields use fixed errors, never arbitrary caller keys.
+fn resource_fields<'v>(value: &'v Value, keys: &[&str]) -> Result<&'v Map<String, Value>, Error> {
+    match value.as_object() {
+        Some(map) if map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)) => {
+            Ok(map)
+        }
+        _ => refuse("Resource input must have exactly the fields for its kind"),
+    }
+}
+
+fn resource_path(value: &Value) -> Result<&str, Error> {
+    let path = text(value, "resource path", 1024)?;
+    if path
+        .chars()
+        .any(|c| c == '\\' || c <= '\u{1f}' || ('\u{7f}'..='\u{9f}').contains(&c))
+    {
+        return refuse("Resource path contains a forbidden character");
+    }
+    if !path.is_empty()
+        && path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.len() > 255)
+    {
+        return refuse("Resource path must contain relative components of at most 255 bytes");
+    }
+    Ok(path)
+}
+
+fn resource_revision(value: &Value) -> Result<&str, Error> {
+    match value.as_str() {
+        Some(value) if lower_hex(value, 64) => Ok(value),
+        _ => refuse("Resource revision must be 64 lowercase hexadecimal characters"),
+    }
+}
+
+fn resource_body(sandbox_id: &str, input: &Value) -> Result<Vec<u8>, Error> {
+    let body = match input.get("kind").and_then(Value::as_str) {
+        Some("reference") => {
+            let value = resource_fields(input, &["kind", "generation", "path"])?;
+            json!({
+                "kind": "reference",
+                "generation": integer(member(value, "generation"), "generation", 1, limits::MAX_SAFE_INTEGER)?,
+                "path": resource_path(member(value, "path"))?,
+            })
+        }
+        Some("read") => {
+            let value = resource_fields(input, &["kind", "reference", "offset", "length"])?;
+            let reference = resource_fields(
+                member(value, "reference"),
+                &[
+                    "version",
+                    "sandboxId",
+                    "generation",
+                    "path",
+                    "rootId",
+                    "rootRevision",
+                    "fileRevision",
+                    "kind",
+                    "size",
+                ],
+            )?;
+            let selected = member(reference, "sandboxId").as_str().unwrap_or_default();
+            record_id(selected, "reference.sandboxId")?;
+            if selected != sandbox_id {
+                return refuse("Resource reference must name the selected sandbox");
+            }
+            let root = member(reference, "rootId").as_str().unwrap_or_default();
+            if !(1..=64).contains(&root.len())
+                || !root
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return refuse(
+                    "Resource rootId must contain 1-64 letters, digits, underscores or hyphens",
+                );
+            }
+            let kind = member(reference, "kind").as_str().unwrap_or_default();
+            if !matches!(kind, "file" | "directory") {
+                return refuse("Resource reference kind must be file or directory");
+            }
+            json!({
+                "kind": "read",
+                "reference": {
+                    "version": integer(member(reference, "version"), "reference.version", 1, 1)?,
+                    "sandboxId": selected,
+                    "generation": integer(member(reference, "generation"), "reference.generation", 1, limits::MAX_SAFE_INTEGER)?,
+                    "path": resource_path(member(reference, "path"))?,
+                    "rootId": root,
+                    "rootRevision": resource_revision(member(reference, "rootRevision"))?,
+                    "fileRevision": resource_revision(member(reference, "fileRevision"))?,
+                    "kind": kind,
+                    "size": integer(member(reference, "size"), "reference.size", 0, limits::MAX_SAFE_INTEGER)?,
+                },
+                "offset": integer(member(value, "offset"), "offset", 0, limits::MAX_SAFE_INTEGER)?,
+                "length": integer(member(value, "length"), "length", 1, 131_072)?,
+            })
+        }
+        _ => return refuse("Resource input kind must be reference or read"),
+    };
+    // Owned compact UTF-8 bytes are complete before the transport is awaited.
+    let bytes = body.to_string().into_bytes();
+    if bytes.len() > 4096 {
+        return refuse("Resource request body exceeds 4096 bytes");
+    }
+    Ok(bytes)
 }
 
 /// Require an object with no unknown key. JSON `null` is a value, not an omission.
