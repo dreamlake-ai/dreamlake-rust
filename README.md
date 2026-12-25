@@ -6,7 +6,7 @@ or resize a terminal.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
-That revision includes all fifteen pipe and terminal operations. There is no
+That revision includes all fifteen pipe and terminal operations plus bounded log iteration. There is no
 stdin for pipe processes, and the rest of the DreamLake API is not covered. This
 SDK has been tested only against local mock servers.
 
@@ -14,7 +14,7 @@ SDK has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "db2abf8784ece228b07ceef34439813e729d878e" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "fbaa0dab72aaec11ce54ce87a216ddccdac425e2" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -22,8 +22,10 @@ Run `cargo check` in your application to verify the dependency. Commit its
 `Cargo.lock` to retain the resolved dependencies. For local development, replace
 the Git dependency with `dreamlake-sdk = { path = "/absolute/path/to/dreamlake-rust" }`.
 
-The initial public source passed normal CI with Rust 1.99.0. Older versions have
-not been tried. Building the TLS library needs a C compiler.
+This revision passed normal CI with Rust 1.99.0. A fresh public Git consumer
+passed 19 log-iterator tests, including the 34-case local HTTP corpus and delayed
+timeout controls. Older Rust versions have not been tried. Building the TLS
+library needs a C compiler.
 
 ## Use
 
@@ -121,11 +123,11 @@ async fn list_files(processes: Processes<'_>) -> Result<(), Error> {
   recover a retained result after uncertainty; recovery is not guaranteed.
 - `accepted` in the answer does not mean that the program read the input.
 
-### Bounded log observation (source-only addition)
+### Bounded log observation
 
-This checkout adds `Processes::stream_logs`, a local convenience over `logs`,
-not a sixteenth wire operation. The pinned public Git revision above does not
-include this addition. No new crate release or live-host qualification is claimed.
+The pinned public Git revision includes `Processes::stream_logs`, a local
+convenience over `logs`, not a sixteenth wire operation. It is available through
+the Git dependency above; there is no crates.io release or live-host qualification.
 
 ```rust,no_run
 use dreamlake_sdk::{Error, Processes, json};
@@ -235,8 +237,8 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
 | | `cancel(process_id, options)` |
-| | `write_terminal(process_id, input, options)` (unreleased) |
-| | `resize_terminal(process_id, input, options)` (unreleased) |
+| | `write_terminal(process_id, input, options)` |
+| | `resize_terminal(process_id, input, options)` |
 
 Inputs, queries and options are JSON objects with the same camelCase names as the
 TypeScript SDK. The only option is `transportTimeoutMs`. `sandbox_reference` and
