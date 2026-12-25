@@ -1,14 +1,14 @@
 # DreamLake sandbox SDK for Rust
 
-Sixteen DreamLake sandbox wire operations in this source tree: create and manage
+Eighteen DreamLake sandbox wire operations in this source tree: create and manage
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
-to or resize a terminal, and observe file references or byte ranges. All sixteen
-operations are included in the pinned Git revision below.
+to or resize a terminal, observe file references or byte ranges, and queue pipe
+input or EOF. The pinned Git revision below includes the first sixteen; pipe
+input and EOF are unreleased source additions.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
-That revision also includes bounded log iteration. There is no
-stdin for pipe processes, and the rest of the DreamLake API is not covered. This
+That revision also includes bounded log iteration. The rest of the DreamLake API is not covered. This
 SDK has been tested only against local mock servers.
 
 ## Install
@@ -80,6 +80,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
+
+### Pipe input and EOF (unreleased source)
+
+For an existing ordinary process started without `terminal`, `write_stdin` and
+`close_stdin` each send one POST. They require the corresponding server routes;
+the pinned public Git dependency above does not yet include these methods.
+
+```rust,no_run
+use dreamlake_sdk::{Error, Processes, Value, json};
+
+async fn send_line(processes: Processes<'_>, id: &str, generation: u64) -> Result<Value, Error> {
+    processes.write_stdin(id, &json!({
+        "generation": generation, "operationId": "input-1", "dataBase64": "aGVsbG8K"
+    }), None).await?;
+    processes.close_stdin(id, &json!({
+        "generation": generation, "operationId": "eof-1"
+    }), None).await
+}
+```
+
+Input objects are closed. Generation is a safe positive integer; operation IDs
+are 1–128 ASCII letters, digits, `.`, `_`, `:` or `-`, starting with a letter or
+digit. Write data is canonical padded standard base64 for 1–16384 bytes. Empty
+data is not EOF, and terminal byte `0x04` is not a portable end-of-input operation.
+
+`accepted` means queued, not consumed. Await write acknowledgement before close
+when ordering matters; EOF drains preceding queued bytes. Writes and EOF share
+operation IDs. A changed input under the same ID conflicts. There is no automatic
+retry or ID generation: after an unknown result, a new-ID resend can apply input
+twice. Explicit identical replay refers to the retained operation only while the
+original daemon retains it; recovery is not guaranteed.
+
+An unpolled future sends nothing. Dropping an in-flight future ends local waiting
+and yields no result; a deadline returns `Error::Timeout`. Neither proves remote
+termination or permits resend. Borrowed input is validated and serialized before
+the request await; safe Rust prevents its concurrent mutation. Returned JSON is
+not success-schema validated. Generated loopback tests cover all 84 shared input
+cases and native controls, not deployed host behavior or a new public install.
 
 ### File references and byte ranges
 

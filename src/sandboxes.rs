@@ -368,6 +368,43 @@ impl Processes<'_> {
         self.sandboxes.send(Method::POST, path, options).await
     }
 
+    /// Queue bytes for an ordinary pipe process: `{generation, operationId, dataBase64}`.
+    ///
+    /// Data is canonical padded standard base64 of 1 to 16384 bytes. Acceptance
+    /// means queued, not consumed. Nothing is retried automatically; after an
+    /// unknown outcome only the same operation ID and input refer to the same
+    /// retained operation, and recovery is not guaranteed.
+    pub async fn write_stdin(
+        &self,
+        process_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/stdin/write", self.one(process_id)?);
+        let body = write_body(input)?;
+        self.sandboxes
+            .request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
+    /// Queue EOF after preceding bytes: `{generation, operationId}`.
+    ///
+    /// Await write acknowledgement when ordering matters. Writes and EOF share
+    /// operation IDs; reusing one with different input conflicts. Acceptance
+    /// does not prove consumption. This does not cancel the host process.
+    pub async fn close_stdin(
+        &self,
+        process_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/stdin/close", self.one(process_id)?);
+        let body = close_stdin_body(input)?;
+        self.sandboxes
+            .request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
     /// Write bytes to a process's terminal: `{generation, operationId, dataBase64}`.
     ///
     /// `dataBase64` is padded standard base64 of 1 to 16384 bytes. After an
@@ -819,6 +856,15 @@ fn write_body(input: &Value) -> Result<Vec<u8>, Error> {
         "generation": integer(generation, "generation", 1, limits::MAX_SAFE_INTEGER)?,
         "operationId": request_id(value, "operationId")?,
         "dataBase64": terminal_data(member(value, "dataBase64"))?,
+    });
+    Ok(body.to_string().into_bytes())
+}
+
+fn close_stdin_body(input: &Value) -> Result<Vec<u8>, Error> {
+    let value = fields(input, "Pipe close", &["generation", "operationId"])?;
+    let body = json!({
+        "generation": integer(member(value, "generation"), "generation", 1, limits::MAX_SAFE_INTEGER)?,
+        "operationId": request_id(value, "operationId")?,
     });
     Ok(body.to_string().into_bytes())
 }
