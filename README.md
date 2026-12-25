@@ -1,8 +1,9 @@
 # DreamLake sandbox SDK for Rust
 
-Fifteen DreamLake sandbox operations: create and manage sandboxes, start
-processes in them on pipes or a terminal (PTY), read their output, and write to
-or resize a terminal.
+Sixteen DreamLake sandbox wire operations in this source tree: create and manage
+sandboxes, start processes on pipes or a terminal (PTY), read their output, write
+to or resize a terminal, and observe file references or byte ranges. The resource
+operation is **Unreleased** and is not in the pinned Git revision below.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
@@ -77,6 +78,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
+
+### File references and byte ranges (Unreleased)
+
+The source-only `read_resource` method sends one POST through the existing
+sandbox family. It requires no host lookup, consent preflight or process start.
+References are opaque revision tuples, not access grants or file snapshots.
+Current owner, namespace, sandbox and file authority remain server checks.
+
+```rust,no_run
+use dreamlake_sdk::{Error, Sandboxes, Value, json};
+
+async fn read_prefix(sandboxes: Sandboxes<'_>, id: &str, generation: u64) -> Result<Value, Error> {
+    let found = sandboxes.read_resource(id, &json!({
+        "kind": "reference", "generation": generation, "path": "output.bin"
+    }), None).await?;
+    sandboxes.read_resource(id, &json!({
+        "kind": "read", "reference": found["reference"], "offset": 0, "length": 4
+    }), None).await
+}
+```
+
+Both input branches and the nine-field reference are closed: extra, missing and
+null fields refuse before HTTP. Paths are relative to sandbox cwd (`""` denotes
+cwd), at most 1024 UTF-8 bytes and 255 bytes per component. Absolute paths,
+empty/dot components, backslashes, and C0/DEL/C1 controls are refused; the client
+does not normalize or URL-decode them. Safe-integer bounds apply; a requested
+range is 1–131072 bytes. The selected sandbox must match the reference.
+
+The borrowing future sends nothing until polled. It validates and serializes
+owned compact UTF-8 bytes (at most 4096) before awaiting transport; safe Rust
+prevents concurrent mutation of its borrowed input. The returned parsed JSON
+object retains the existing native response behavior: no new success-schema
+validator or base64 decoder. `bytesBase64` stays unchanged. A short tail and
+zero bytes at exact EOF are valid; the server refuses reads beyond EOF or of
+directories.
+
+A stale reference returns `Error::Http` with code `sandbox_resource_changed` and
+no range bytes. There is no automatic refresh, retry, recovery handle, or public
+request ID. After timeout, cancellation or a lost reply, remote completion is
+unknown. An explicit new observation rechecks authority and revision; it is not
+idempotent recovery. The existing 403 dialect remains `request_failed`.
+
+`cargo test --locked --test resources` executes the unchanged shared 155-case
+corpus through public API and generated loopback HTTP, plus Rust-native lifetime
+controls. This is source qualification, not installed or live-host acceptance.
 
 ### Terminals
 
@@ -236,7 +282,7 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `list(query, options)` | `connect(process_id, options)` |
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
-| | `cancel(process_id, options)` |
+| `read_resource(sandbox_id, input, options)` (unreleased) | `cancel(process_id, options)` |
 | | `write_terminal(process_id, input, options)` |
 | | `resize_terminal(process_id, input, options)` |
 
