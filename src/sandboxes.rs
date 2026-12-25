@@ -157,6 +157,25 @@ impl<'a> Sandboxes<'a> {
             .await
     }
 
+    /// Observe one directory page through one resource-list POST.
+    ///
+    /// Input is exactly `{version:1, generation, path, cursor}`; cursor is null
+    /// initially or the exact returned continuation. Validation and compact
+    /// serialization occur on first poll before the transport await. Each page
+    /// is reauthorized by the server; a cursor grants no access or snapshot.
+    /// No pagination, retry, stale-cursor restart or remote cancellation is added.
+    pub async fn list_resources(
+        &self,
+        sandbox_id: &str,
+        input: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let path = format!("{}/resources/list", self.at(sandbox_id)?);
+        let body = resource_list_body(sandbox_id, input)?;
+        self.request(Method::POST, path, vec![], Some(body), options, 0)
+            .await
+    }
+
     /// List one page: `{limit?, cursor?}`.
     pub async fn list(
         &self,
@@ -1580,6 +1599,79 @@ fn resource_body(sandbox_id: &str, input: &Value) -> Result<Vec<u8>, Error> {
         return refuse("Resource request body exceeds 4096 bytes");
     }
     Ok(bytes)
+}
+
+fn resource_list_body(sandbox_id: &str, input: &Value) -> Result<Vec<u8>, Error> {
+    let value = resource_fields(input, &["version", "generation", "path", "cursor"])?;
+    let version = integer(member(value, "version"), "version", 1, 1)?;
+    let generation = integer(
+        member(value, "generation"),
+        "generation",
+        1,
+        limits::MAX_SAFE_INTEGER,
+    )?;
+    let path = resource_path(member(value, "path"))?;
+    let cursor = match member(value, "cursor") {
+        Value::Null => Value::Null,
+        cursor => {
+            let c = resource_fields(
+                cursor,
+                &[
+                    "version",
+                    "sandboxId",
+                    "generation",
+                    "path",
+                    "rootId",
+                    "rootRevision",
+                    "hostCursor",
+                ],
+            )?;
+            let selected = member(c, "sandboxId").as_str().unwrap_or_default();
+            record_id(selected, "cursor.sandboxId")?;
+            let cursor_version = integer(member(c, "version"), "cursor.version", 1, 1)?;
+            let cursor_generation = integer(
+                member(c, "generation"),
+                "cursor.generation",
+                1,
+                limits::MAX_SAFE_INTEGER,
+            )?;
+            let cursor_path = resource_path(member(c, "path"))?;
+            if selected != sandbox_id || cursor_generation != generation || cursor_path != path {
+                return refuse(
+                    "Resource cursor must match the selected sandbox, generation and path",
+                );
+            }
+            let root = member(c, "rootId").as_str().unwrap_or_default();
+            if !(1..=64).contains(&root.len())
+                || !root
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return refuse(
+                    "Resource cursor rootId must contain 1-64 ASCII letters, digits, underscores or hyphens",
+                );
+            }
+            let host = member(c, "hostCursor").as_str().unwrap_or_default();
+            let parts: Vec<_> = host.splitn(4, ':').collect();
+            if parts.len() != 3
+                || !(1..=4).contains(&parts[0].len())
+                || !parts[0].bytes().all(|b| b.is_ascii_digit())
+                || parts[1].len() != 13
+                || !parts[1].bytes().all(|b| b.is_ascii_digit())
+                || !lower_hex(parts[2], 64)
+            {
+                return refuse("Resource host cursor has invalid syntax");
+            }
+            json!({"version":cursor_version,"sandboxId":selected,"generation":cursor_generation,"path":cursor_path,"rootId":root,"rootRevision":resource_revision(member(c,"rootRevision"))?,"hostCursor":host})
+        }
+    };
+    let body = json!({"version":version,"generation":generation,"path":path,"cursor":cursor})
+        .to_string()
+        .into_bytes();
+    if body.len() > 8192 {
+        return refuse("Resource list request body exceeds 8192 bytes");
+    }
+    Ok(body)
 }
 
 /// Require an object with no unknown key. JSON `null` is a value, not an omission.
