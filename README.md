@@ -4,7 +4,8 @@ Eighteen DreamLake sandbox wire operations in this source tree: create and manag
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
 to or resize a terminal, observe file references or byte ranges, and queue pipe
 input or EOF. The pinned Git revision below includes the first sixteen; pipe
-input and EOF are unreleased source additions.
+input and EOF are unreleased source additions. The local [bounded `run`](#bounded-run-source-only)
+convenience is also source-only and adds no wire operation.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
@@ -402,3 +403,83 @@ listed and checked in `tests/pty_conformance.rs`:
   Unrecognized text is hidden behind `request_failed`.
 
 MIT license.
+
+## Bounded run (source only)
+
+`Processes::run` sends one literal-argv start, then sequential logs reads with
+required closed local limits. It is not included in the public Git install
+revision above and has not been qualified against a live host/provider.
+
+```rust,no_run
+use dreamlake_sdk::{Client, Transport, RunReason, RunError, json};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let transport = Transport::new()?;
+let client = Client::new(&transport, "https://api.dreamlake.ai", "explicit-token")?;
+let result = client.sandboxes("my-namespace").processes(&"a".repeat(64))
+    .run(&json!({
+        "requestId": "build-observe-42", "generation": 1,
+        "argv": ["cargo", "test", "--locked"]
+    }), &json!({
+        "totalTimeoutMs": 60000, "maxPages": 100, "maxOutputBytes": 1048576
+    }), None).await;
+match result {
+    Ok(result) => {
+        if result.reason == RunReason::Terminal {
+            // Complete only if drained with no truncation on any page.
+            println!("complete: {}", result.progress.output.complete);
+        }
+        // Decode each base64 chunk separately, preserving stream/order and bytes.
+    }
+    Err(RunError::NotSent) => { /* preflight refused, no request sent */ }
+    Err(RunError::Failed { phase, kind, progress, .. }) => {
+        // Fixed safe diagnostics and partial progress, never permission to retry.
+        println!("{phase:?} {kind:?}; pages: {}", progress.output.pages_read);
+    }
+    Err(_) => { /* future non-exhaustive error variant */ }
+}
+# Ok(()) }
+```
+
+All three limits are required: total milliseconds 1–300000, log pages 1–1000,
+and retained decoded bytes 1–8388608. Finite whole numeric values such as `1.0`
+and `1e0` are accepted; booleans, fractions, missing/null/extra fields refuse.
+Existing input validators and transport options are unchanged. Values are
+validated and serialized at first poll before the first await. Unpolled futures
+send nothing. Rust borrowing prevents mutation of those `Value`s while the
+future borrows them; this API offers no interior-mutation escape.
+
+Reasons are `terminal`, `deadline`, `page_limit`, `output_limit`, `unknown`,
+`gap` and `unavailable`. Nonzero exit is a normal terminal result. Unknown is
+not terminal. Process and created are present on a successful result. Whole
+pages only are admitted: an overflowing fetched page increments pages-read but
+keeps prior chunks and cursor. Truncation is sticky even on that page. At most
+128 chunks per page are accepted. Output remains canonical base64 chunks, not
+UTF-8 text or concatenated encoded data. `complete` requires a terminal,
+drained available page and no truncation anywhere in the observation.
+
+The monotonic total includes start, reads and quiet-page pacing; it does not
+replace the remote `timeoutSeconds`. An earlier request timeout stays an error
+after delayed polling. A completed intrinsic transport error also stays an
+error; its original cause is not reconstructed from elapsed time. Late successes
+are discarded using the preselected earlier request/total bound. A local total
+expiry before validated ACK is an error with unknown identity, after ACK it can
+return `deadline`. These are observation bounds, not a hard wall or a total
+allocation bound; the unchanged Rust transport still materializes a response
+within its existing 32 MiB body ceiling before run validation.
+
+Dropping a polled future cancels the local exchange and yields no value, error
+or partial-progress snapshot. It does not send remote cancellation or EOF and
+does not prove remote completion. There is no producer task, SDK retry, automatic
+lookup, stdin close, wait, cancel or delete. Reqwest retries remain disabled by
+the existing transport; the local 64-case trace observed 84 physical requests,
+including exactly 47 start POSTs. Other language native GET behavior is not
+assumed here. Caller-owned shared transport remains usable after a dropped run.
+
+`RunError` has no underlying error source and retains no raw URL, headers, body,
+argv or env. A missing process in safe progress means no validated ACK, not no
+effect. Keep the exact request ID and original input for an explicit same-input
+recovery action; a fresh ID can execute twice. With known identity, observation
+or cancellation is an explicit caller choice. Leader termination never proves
+that descendants are gone. Source changes do not publish a crate or change the
+reviewed public Git revision; `publish = false` remains unchanged.

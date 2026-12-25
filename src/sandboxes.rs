@@ -252,6 +252,256 @@ impl Processes<'_> {
             .await
     }
 
+    /// Start once, then observe sequential logs with required closed local limits
+    /// `{totalTimeoutMs:1..=300000,maxPages:1..=1000,maxOutputBytes:1..=8388608}`.
+    ///
+    /// Snapshots are made at first poll before the first await. An unpolled future
+    /// does nothing. Dropping a polled future cancels local observation and returns
+    /// no result/error or partial progress; it never cancels the remote process.
+    /// No retries, implicit EOF, background producer or remote cleanup are added.
+    /// Output is admitted whole-page; limits do not bound total transport allocation.
+    pub async fn run(
+        &self,
+        input: &Value,
+        limits: &Value,
+        options: Option<&Value>,
+    ) -> Result<RunResult, RunError> {
+        use tokio::time::{Instant, sleep_until};
+        let preflight = || -> Result<_, Error> {
+            let path = self.base()?;
+            let body = start_body(input)?;
+            let limits = fields(
+                limits,
+                "Run limits",
+                &["totalTimeoutMs", "maxPages", "maxOutputBytes"],
+            )?;
+            let total = integer(
+                member(limits, "totalTimeoutMs"),
+                "totalTimeoutMs",
+                1,
+                300_000,
+            )?;
+            let pages = integer(member(limits, "maxPages"), "maxPages", 1, 1000)?;
+            let bytes = integer(
+                member(limits, "maxOutputBytes"),
+                "maxOutputBytes",
+                1,
+                8_388_608,
+            )?;
+            let start_timeout = deadline(options, 0)?;
+            let log_timeout = deadline(options, limits::MAX_LOG_WAIT_MS)?;
+            let generation = integer(
+                &input["generation"],
+                "generation",
+                1,
+                limits::MAX_SAFE_INTEGER,
+            )?;
+            let request_id = input["requestId"]
+                .as_str()
+                .ok_or_else(|| Error::NotSent("requestId must be a string".to_owned()))?
+                .to_owned();
+            Ok((
+                path,
+                body,
+                total,
+                pages,
+                bytes,
+                start_timeout,
+                log_timeout,
+                generation,
+                request_id,
+            ))
+        };
+        let (
+            path,
+            body,
+            total,
+            max_pages,
+            max_bytes,
+            start_timeout,
+            log_timeout,
+            generation,
+            request_id,
+        ) = preflight().map_err(|_| RunError::NotSent)?;
+        let until = Instant::now() + Duration::from_millis(total);
+        let mut progress = RunProgress {
+            version: 1,
+            request_id,
+            generation,
+            created: None,
+            process: None,
+            output: RunOutput {
+                encoding: "base64".to_owned(),
+                chunks: vec![],
+                decoded_bytes: 0,
+                pages_read: 0,
+                cursor: None,
+                truncated: false,
+                complete: false,
+            },
+        };
+        let mut phase = RunPhase::Start;
+        let ack = match run_request(
+            self.sandboxes.client,
+            Call {
+                method: Method::POST,
+                path: path.clone(),
+                query: vec![],
+                body: Some(body),
+                deadline: start_timeout,
+            },
+            until,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(RunRequestFailure::Deadline) => {
+                return run_finish(progress, phase, RunReason::Deadline);
+            }
+            Err(RunRequestFailure::Request(error)) => {
+                return Err(run_failure(phase, error, progress));
+            }
+        };
+        if !ack
+            .as_object()
+            .is_some_and(|m| m.len() == 2 && m.contains_key("process") && m.contains_key("created"))
+            || !ack["created"].is_boolean()
+        {
+            return Err(run_failure(
+                phase,
+                Error::LogStreamResponseInvalid,
+                progress,
+            ));
+        }
+        let process = match run_process(&ack["process"], self.sandbox_id, generation, None) {
+            Ok(process) => process,
+            Err(error) => return Err(run_failure(phase, error, progress)),
+        };
+        let id = process.id.clone();
+        let unknown = process.state == "unknown";
+        progress.created = ack["created"].as_bool();
+        progress.process = Some(process);
+        if unknown {
+            return run_finish(progress, phase, RunReason::Unknown);
+        }
+        phase = RunPhase::Logs;
+        let mut follow = false;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                return run_finish(progress, phase, RunReason::Deadline);
+            }
+            let remaining = until.saturating_duration_since(now).as_millis() as u64;
+            let wait = if follow {
+                remaining
+                    .min(log_timeout.as_millis() as u64)
+                    .saturating_sub(WAIT_TRANSPORT_OVERHEAD_MS)
+                    .min(limits::MAX_LOG_WAIT_MS)
+            } else {
+                0
+            };
+            let mut query = vec![];
+            if let Some(cursor) = &progress.output.cursor {
+                query.push(("cursor", cursor.clone()));
+            }
+            query.push(("waitMs", wait.to_string()));
+            let page = match run_request(
+                self.sandboxes.client,
+                Call {
+                    method: Method::GET,
+                    path: format!("{path}/{id}/logs"),
+                    query,
+                    body: None,
+                    deadline: log_timeout,
+                },
+                until,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(RunRequestFailure::Deadline) => {
+                    return run_finish(progress, phase, RunReason::Deadline);
+                }
+                Err(RunRequestFailure::Request(error)) => {
+                    return Err(run_failure(phase, error, progress));
+                }
+            };
+            if page["output"]["status"] == "available"
+                && !page["output"]["chunks"]
+                    .as_array()
+                    .is_some_and(|v| v.len() <= 128)
+            {
+                return Err(run_failure(
+                    phase,
+                    Error::LogStreamResponseInvalid,
+                    progress,
+                ));
+            }
+            let control = match stream_page(&page, self.sandbox_id, &id, Some(generation)) {
+                Ok(c) => c,
+                Err(e) => return Err(run_failure(phase, e, progress)),
+            };
+            let process =
+                match run_process(&page["process"], self.sandbox_id, generation, Some(&id)) {
+                    Ok(p) => p,
+                    Err(e) => return Err(run_failure(phase, e, progress)),
+                };
+            // All fields below were checked before changing any accepted progress.
+            let mut chunks = vec![];
+            let mut count = 0u64;
+            if let Some(values) = page["output"]["chunks"].as_array() {
+                for chunk in values {
+                    let data = chunk["data"].as_str().expect("validated chunk data");
+                    count += base64_length(data).expect("validated base64") as u64;
+                    if !data.is_empty() {
+                        chunks.push(RunChunk {
+                            stream: chunk["stream"]
+                                .as_str()
+                                .expect("validated stream")
+                                .to_owned(),
+                            data: data.to_owned(),
+                        });
+                    }
+                }
+            }
+            progress.output.pages_read += 1;
+            let unknown = process.state == "unknown";
+            progress.process = Some(process);
+            if control.reason == Some(LogStreamEndReason::Gap) {
+                return run_finish(progress, phase, RunReason::Gap);
+            }
+            if control.reason == Some(LogStreamEndReason::Unavailable) {
+                return run_finish(progress, phase, RunReason::Unavailable);
+            }
+            progress.output.truncated |= page["output"]["truncated"]
+                .as_bool()
+                .expect("validated truncated");
+            if count > max_bytes - progress.output.decoded_bytes {
+                return run_finish(progress, phase, RunReason::OutputLimit);
+            }
+            progress.output.chunks.extend(chunks);
+            progress.output.decoded_bytes += count;
+            progress.output.cursor = control.cursor;
+            follow = !control.has_more;
+            if unknown {
+                return run_finish(progress, phase, RunReason::Unknown);
+            }
+            if control.reason == Some(LogStreamEndReason::Terminal) {
+                progress.output.complete = !progress.output.truncated;
+                return run_finish(progress, phase, RunReason::Terminal);
+            }
+            if progress.output.decoded_bytes == max_bytes {
+                return run_finish(progress, phase, RunReason::OutputLimit);
+            }
+            if progress.output.pages_read == max_pages {
+                return run_finish(progress, phase, RunReason::PageLimit);
+            }
+            if follow {
+                sleep_until((now + Duration::from_millis(100)).min(until)).await;
+            }
+        }
+    }
+
     /// Get one process. The state `unknown` is not final.
     pub async fn get(&self, process_id: &str, options: Option<&Value>) -> Result<Value, Error> {
         let path = self.one(process_id)?;
@@ -449,6 +699,280 @@ impl Processes<'_> {
         let base = self.base()?;
         record_id(process_id, "processId")?;
         Ok(format!("{base}/{process_id}"))
+    }
+}
+
+/// Fixed reasons for ending bounded run observation, never remote cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunReason {
+    /// A terminal leader and its drained available output were observed.
+    Terminal,
+    /// The local total observation budget expired after a validated ACK.
+    Deadline,
+    /// The maximum number of SDK log dispatches was consumed.
+    PageLimit,
+    /// The next whole page did not fit, or retained bytes reached the budget.
+    OutputLimit,
+    /// The server reports unknown state; this is not terminal.
+    Unknown,
+    /// Output retention no longer includes the requested cursor.
+    Gap,
+    /// The output cannot be read.
+    Unavailable,
+}
+
+/// The phase in which a run failed after local admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhase {
+    /// Start acknowledgement has not been validated.
+    Start,
+    /// Start was acknowledged; output observation failed.
+    Logs,
+}
+
+/// Fixed safe run failure classifications. Dropping a future yields no error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunFailureKind {
+    /// The particular request was refused before dispatch.
+    NotSent,
+    /// A non-success HTTP status was received.
+    Http,
+    /// A local request time limit expired.
+    Timeout,
+    /// No complete usable transport response arrived.
+    Transport,
+    /// A success response did not satisfy the run control envelope.
+    ResponseInvalid,
+}
+
+/// Validated process identity and termination view, without server metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunProcess {
+    /// Exact process ID returned by start.
+    pub id: String,
+    /// The selected sandbox ID.
+    pub sandbox_id: String,
+    /// Exact caller-supplied generation.
+    pub generation: u64,
+    /// Current recognized process state; unknown is not terminal.
+    pub state: String,
+    /// Exit code, explicitly absent until known.
+    pub exit_code: Option<i64>,
+    /// Terminating signal, explicitly absent until known.
+    pub signal: Option<i64>,
+    /// Only the leader, never its descendants.
+    pub leader_termination_confirmed: bool,
+    /// Always true; observation cannot prove descendant cleanup.
+    pub descendants_may_remain: bool,
+}
+
+/// One unchanged canonical base64 chunk. Decode each chunk separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunChunk {
+    /// stdout, stderr or pty, preserving server order.
+    pub stream: String,
+    /// Bytes need not be UTF-8; never concatenate encoded strings.
+    pub data: String,
+}
+
+/// Whole-page retained output, not a hard bound on transport allocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutput {
+    /// Always base64.
+    pub encoding: String,
+    /// Nonempty chunks from admitted pages, in original order.
+    pub chunks: Vec<RunChunk>,
+    /// Decoded retained bytes, at most maxOutputBytes.
+    pub decoded_bytes: u64,
+    /// Validated pages, including an overflowing, gap or unavailable page.
+    pub pages_read: u64,
+    /// Last admitted page cursor; never advanced on overflow.
+    pub cursor: Option<String>,
+    /// Sticky server-reported truncation, including an overflowing page.
+    pub truncated: bool,
+    /// Terminal and drained available output with no observed truncation.
+    pub complete: bool,
+}
+
+/// Safe progress. An absent process means unknown start outcome, not no effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunProgress {
+    /// Local result format version, always 1.
+    pub version: u8,
+    /// Original stable caller request ID.
+    pub request_id: String,
+    /// Original generation.
+    pub generation: u64,
+    /// Present only after a validated acknowledgement.
+    pub created: Option<bool>,
+    /// Present only after a validated acknowledgement.
+    pub process: Option<RunProcess>,
+    /// Previously admitted output, preserved on failure.
+    pub output: RunOutput,
+}
+
+/// Local composite result, not one HTTP response. Process and created are present.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunResult {
+    /// Validated identity and whole-page output.
+    #[serde(flatten)]
+    pub progress: RunProgress,
+    /// Why observation stopped; does not imply remote termination.
+    pub reason: RunReason,
+}
+
+/// Safe run error: no raw cause, request, response body, URL, argv or env.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunError {
+    /// Local preflight refused before any request. No input values are retained.
+    NotSent,
+    /// Failure after local admission; start or later outcome may be unknown.
+    Failed {
+        /// Start or logs phase.
+        phase: RunPhase,
+        /// Fixed classification.
+        kind: RunFailureKind,
+        /// HTTP status only, when established by the transport.
+        status: Option<u16>,
+        /// Validated safe partial progress; never permission to start again.
+        progress: Box<RunProgress>,
+    },
+}
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent => f.write_str("sandbox run not sent"),
+            Self::Failed { phase, kind, .. } => write!(f, "sandbox run {phase:?}: {kind:?}"),
+        }
+    }
+}
+impl std::error::Error for RunError {}
+
+fn run_failure(phase: RunPhase, error: Error, progress: RunProgress) -> RunError {
+    let (kind, status) = match error {
+        Error::NotSent(_) => (RunFailureKind::NotSent, None),
+        Error::Http { status, .. } => (RunFailureKind::Http, Some(status)),
+        Error::Timeout => (RunFailureKind::Timeout, None),
+        Error::Response { .. } | Error::LogStreamResponseInvalid => {
+            (RunFailureKind::ResponseInvalid, None)
+        }
+        _ => (RunFailureKind::Transport, None),
+    };
+    RunError::Failed {
+        phase,
+        kind,
+        status,
+        progress: Box::new(progress),
+    }
+}
+fn run_finish(
+    progress: RunProgress,
+    phase: RunPhase,
+    reason: RunReason,
+) -> Result<RunResult, RunError> {
+    if progress.process.is_none() {
+        Err(run_failure(phase, Error::Timeout, progress))
+    } else {
+        Ok(RunResult { progress, reason })
+    }
+}
+
+fn run_process(
+    value: &Value,
+    sandbox: &str,
+    generation: u64,
+    id: Option<&str>,
+) -> Result<RunProcess, Error> {
+    let invalid = || Error::LogStreamResponseInvalid;
+    let map = value.as_object().ok_or_else(invalid)?;
+    let current_id = value["id"].as_str().ok_or_else(invalid)?;
+    record_id(current_id, "processId").map_err(|_| invalid())?;
+    let current = integer(
+        &value["generation"],
+        "generation",
+        1,
+        limits::MAX_SAFE_INTEGER,
+    )
+    .map_err(|_| invalid())?;
+    let state = value["state"].as_str().ok_or_else(invalid)?;
+    if id.is_some_and(|id| id != current_id)
+        || value["sandboxId"] != sandbox
+        || current != generation
+        || ![
+            "reserved",
+            "dispatching",
+            "starting",
+            "running",
+            "unknown",
+            "exited",
+            "cancelled",
+            "timed_out",
+            "failed",
+            "not_launched",
+        ]
+        .contains(&state)
+        || !value["leaderTerminationConfirmed"].is_boolean()
+        || value["descendantsMayRemain"] != true
+    {
+        return Err(invalid());
+    }
+    let nullable = |name: &str| -> Result<Option<i64>, Error> {
+        let v = map.get(name).ok_or_else(invalid)?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let n = v.as_f64().ok_or_else(invalid)?;
+        if n.fract() != 0.0 || n.abs() > limits::MAX_SAFE_INTEGER as f64 {
+            return Err(invalid());
+        }
+        Ok(Some(n as i64))
+    };
+    Ok(RunProcess {
+        id: current_id.to_owned(),
+        sandbox_id: sandbox.to_owned(),
+        generation,
+        state: state.to_owned(),
+        exit_code: nullable("exitCode")?,
+        signal: nullable("signal")?,
+        leader_termination_confirmed: value["leaderTerminationConfirmed"]
+            .as_bool()
+            .ok_or_else(invalid)?,
+        descendants_may_remain: true,
+    })
+}
+
+enum RunRequestFailure {
+    Deadline,
+    Request(Error),
+}
+async fn run_request(
+    client: &Client,
+    call: Call,
+    until: tokio::time::Instant,
+) -> Result<Value, RunRequestFailure> {
+    use tokio::time::{Instant, timeout_at};
+    let now = Instant::now();
+    if now >= until {
+        return Err(RunRequestFailure::Deadline);
+    }
+    // Choose request-versus-total before polling, preserving the accepted
+    // iterator semantics during scheduler pauses. Keep the inner timeout whole.
+    let bound = until.min(now + call.deadline);
+    let request_limited = bound < until;
+    match timeout_at(bound, client.send(call)).await {
+        Ok(Err(error)) => Err(RunRequestFailure::Request(error)),
+        Ok(Ok(value)) if Instant::now() < bound => Ok(value),
+        _ if request_limited => Err(RunRequestFailure::Request(Error::Timeout)),
+        _ => Err(RunRequestFailure::Deadline),
     }
 }
 
