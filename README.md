@@ -3,9 +3,8 @@
 Nineteen DreamLake sandbox wire operations in this source tree: create and manage
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
 to or resize a terminal, observe file references or byte ranges, and queue pipe
-input or EOF, and [list one directory page](#directory-pages-unreleased-source).
-Directory listing is unreleased source support. The pinned Git revision below
-includes the preceding eighteen operations and excludes directory listing.
+input or EOF, and [list one directory page](#directory-pages).
+The pinned Git revision below includes all nineteen operations.
 The local [bounded `run`](#bounded-run) convenience is also included and adds no
 wire operation.
 
@@ -18,7 +17,7 @@ SDK has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "057ad52b986fce38f7a30160c96796a17ce9e836" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "5e3176e614923cdb0fcd89d8b92be6b9dabf212d" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -26,8 +25,15 @@ Run `cargo check` in your application to verify the dependency. Commit its
 `Cargo.lock` to retain the resolved dependencies. For local development, replace
 the Git dependency with `dreamlake-sdk = { path = "/absolute/path/to/dreamlake-rust" }`.
 
-The pinned source passed normal CI. A fresh public Git consumer at this exact
-revision passed thirteen stdin and run test functions with Rust 1.99.0: the
+A fresh public Git consumer at the pinned revision passed ten LIST test
+functions, including the 208-case corpus: 61 POSTs and 147 local refusals. All
+23 source files and the locked dependency checksums matched. Native future-drop,
+deadline, continuation and file-reference controls are included in those ten
+functions; these counts overlap and are not added. This qualifies the exact Git
+revision, not a crates.io package or live-host behavior.
+
+Earlier public Git revision `057ad52b986fce38f7a30160c96796a17ce9e836`
+passed thirteen stdin and run test functions with Rust 1.99.0: the
 84-case input corpus, the 64-case run corpus, and 27 native run scenarios. These
 counts overlap and are not added. All 21 source files and 162 registry checksum
 entries matched the locked installation. The three run cancellation cases use
@@ -336,7 +342,7 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
 | `read_resource(sandbox_id, input, options)` | `cancel(process_id, options)` |
-| `list_resources(sandbox_id, input, options)` (unreleased) | |
+| `list_resources(sandbox_id, input, options)` | |
 | | `write_terminal(process_id, input, options)` |
 | | `resize_terminal(process_id, input, options)` |
 | | `write_stdin(process_id, input, options)` |
@@ -500,15 +506,14 @@ that descendants are gone. Source changes do not publish a crate or change the
 reviewed public Git revision; `publish = false` remains unchanged.
 
 
-## Directory pages (unreleased source)
+## Directory pages
 
 `Sandboxes::list_resources(&self, sandbox_id: &str, input: &Value,
 options: Option<&Value>) -> Result<Value, Error>` observes one directory page
-through the existing resource-list POST contract. It is not included in the
-qualified public Git pin above. This source candidate and local generated
-fixtures do not establish a deployed LIST endpoint or selected-host/provider
-qualification. No dependency, version, public pin or `publish = false` setting
-changes here.
+through the existing resource-list POST contract. It is included in the
+qualified public Git pin above and requires the corresponding server route.
+The installed generated-server checks do not establish selected-host/provider
+qualification. The crate remains unpublished on crates.io (`publish = false`).
 
 ```rust,no_run
 use dreamlake_sdk::{Client, Error, Value, json};
@@ -570,8 +575,9 @@ threads, including deliberate early abandonment.
 
 `tests/fixtures/sandbox-resource-list-v1.json` is the unchanged 208-case corpus
 (SHA-256 `68c09ff9f88b83ecce29bf05ccbc1559b75230980cc44dff7818be3df1d492ed`).
-Actual public loopback HTTP tests cover all 208, including six numeric lexical
-cases and the explicit Rust 403/error dialect, plus native future-drop, deadlines,
+The fresh public Git consumer passed all 208 through generated loopback HTTP,
+including six numeric lexical cases and the explicit Rust 403/error dialect,
+within ten test functions. The same functions cover native future-drop, deadlines,
 response loss/redaction, explicit 200+1 pagination, fresh restart, file-reference
 and distinct byte-range controls. Earlier corpora and closed public Git
 qualifications are retained without replay.
