@@ -2,12 +2,12 @@
 
 Sixteen DreamLake sandbox wire operations in this source tree: create and manage
 sandboxes, start processes on pipes or a terminal (PTY), read their output, write
-to or resize a terminal, and observe file references or byte ranges. The resource
-operation is **Unreleased** and is not in the pinned Git revision below.
+to or resize a terminal, and observe file references or byte ranges. All sixteen
+operations are included in the pinned Git revision below.
 
 **Public Git source is available.** This crate is not published on crates.io;
 `publish = false` remains set. Install the reviewed exact Git revision below.
-That revision includes all fifteen pipe and terminal operations plus bounded log iteration. There is no
+That revision also includes bounded log iteration. There is no
 stdin for pipe processes, and the rest of the DreamLake API is not covered. This
 SDK has been tested only against local mock servers.
 
@@ -15,7 +15,7 @@ SDK has been tested only against local mock servers.
 
 ```toml
 [dependencies]
-dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "fbaa0dab72aaec11ce54ce87a216ddccdac425e2" }
+dreamlake-sdk = { git = "https://github.com/dreamlake-ai/dreamlake-rust", rev = "fb0bd3fdc18680361c7bda39b615d20c5cb00440" }
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -23,10 +23,12 @@ Run `cargo check` in your application to verify the dependency. Commit its
 `Cargo.lock` to retain the resolved dependencies. For local development, replace
 the Git dependency with `dreamlake-sdk = { path = "/absolute/path/to/dreamlake-rust" }`.
 
-This revision passed normal CI with Rust 1.99.0. A fresh public Git consumer
-passed 19 log-iterator tests, including the 34-case local HTTP corpus and delayed
-timeout controls. Older Rust versions have not been tried. Building the TLS
-library needs a C compiler.
+The source tree passed normal CI. A fresh public Git consumer pinned to this
+revision passed nine resource test functions with Rust 1.99.0, including the
+shared 155-case corpus through generated HTTP and native cancellation, deadline,
+lost-reply and malformed-response controls. The earlier Git qualification of
+log iteration remains separate; it was not rerun for this resource qualification.
+Older Rust versions have not been tried. Building the TLS library needs a C compiler.
 
 ## Use
 
@@ -79,9 +81,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `host-workspace` adds no isolation: the process runs on the host with that
 host's files and network.
 
-### File references and byte ranges (Unreleased)
+### File references and byte ranges
 
-The source-only `read_resource` method sends one POST through the existing
+The `read_resource` method sends one POST through the existing
 sandbox family. It requires no host lookup, consent preflight or process start.
 References are opaque revision tuples, not access grants or file snapshots.
 Current owner, namespace, sandbox and file authority remain server checks.
@@ -122,7 +124,9 @@ idempotent recovery. The existing 403 dialect remains `request_failed`.
 
 `cargo test --locked --test resources` executes the unchanged shared 155-case
 corpus through public API and generated loopback HTTP, plus Rust-native lifetime
-controls. This is source qualification, not installed or live-host acceptance.
+controls. The same tests also passed against the exact public Git dependency
+pinned above. These generated-server checks do not establish live-host acceptance
+or a crates.io release.
 
 ### Terminals
 
@@ -282,7 +286,7 @@ cargo test --locked --test pty_conformance example_terminal_fail_fix_repeat -- -
 | `list(query, options)` | `connect(process_id, options)` |
 | `stop(sandbox_id, options)` | `logs(process_id, query, options)` |
 | `delete(sandbox_id, options)` | `wait(process_id, query, options)` |
-| `read_resource(sandbox_id, input, options)` (unreleased) | `cancel(process_id, options)` |
+| `read_resource(sandbox_id, input, options)` | `cancel(process_id, options)` |
 | | `write_terminal(process_id, input, options)` |
 | | `resize_terminal(process_id, input, options)` |
 
